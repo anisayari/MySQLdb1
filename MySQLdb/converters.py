@@ -33,6 +33,7 @@ MySQL.connect().
 """
 
 from _mysql import string_literal, escape_sequence, escape_dict, escape, NULL
+from _mysql_exceptions import ProgrammingError
 from MySQLdb.constants import FIELD_TYPE, FLAG
 from MySQLdb.times import *
 
@@ -79,7 +80,13 @@ def Unicode2Str(s, d):
 Long2Int = Thing2Str
 
 def Float2Str(o, d):
-    return '%.15g' % o
+    """Render a finite binary float without truncating its last digits."""
+    # repr on a built-in float retains round-trip precision, even on older
+    # interpreters where str(float) prints fewer significant digits.
+    literal = repr(float(o))
+    if literal.lower() in ('nan', '-nan', 'inf', '-inf'):
+        raise ProgrammingError('MySQL cannot store a non-finite float')
+    return literal
 
 def None2NULL(o, d):
     """Convert None to NULL."""
@@ -180,8 +187,31 @@ conversions = {
 
 try:
     from decimal import Decimal
-    conversions[FIELD_TYPE.DECIMAL] = Decimal
-    conversions[FIELD_TYPE.NEWDECIMAL] = Decimal
+
+    def DecimalFromField(value):
+        """Decode a DECIMAL column without an intermediate binary float."""
+        if not isinstance(value, str) and hasattr(value, 'decode'):
+            value = value.decode('ascii')
+        return Decimal(value)
+
+    def Decimal2Str(value, conversions):
+        """Preserve the exact coefficient and scale of a finite Decimal."""
+        exponent = value.as_tuple()[2]
+        if not isinstance(exponent, (IntType, LongType)):
+            raise ProgrammingError('MySQL cannot store a non-finite decimal')
+        # MySQL treats exponent notation as approximate. Use fixed point for
+        # representable DECIMAL values (maximum precision 65). Avoid expanding
+        # arbitrary exponents into huge strings outside that range.
+        if -65 <= exponent <= 65:
+            try:
+                return format(value, 'f')
+            except NameError:
+                pass  # Python versions before the built-in format function
+        return str(value)
+
+    conversions[Decimal] = Decimal2Str
+    conversions[FIELD_TYPE.DECIMAL] = DecimalFromField
+    conversions[FIELD_TYPE.NEWDECIMAL] = DecimalFromField
 except ImportError:
     pass
 
